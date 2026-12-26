@@ -98,6 +98,31 @@ class FillsBlanks:
         self.train(was_training)
         return new
 
+    def last_scores(self, ids):
+        """Next-token scores after the last token of each row."""
+        return self(ids)[0][:, -1]
+
+    @torch.no_grad()
+    def fill_many(self, ids, end_id, banned_ids=(), max_new=16, temperature=0.8, top_k=50):
+        """One random fill for every row of ids, all at once. Rows must be the same length."""
+        self.eval()
+        rows, done = [[] for _ in ids], [False] * len(ids)
+        for _ in range(min(max_new, self.max_len - ids.size(1))):
+            scores = self.last_scores(ids)
+            scores[:, list(banned_ids)] = float("-inf")
+            best, best_ids = scores.topk(min(top_k, scores.size(1)))
+            pick = torch.multinomial((best / temperature).softmax(-1), 1)
+            tokens = best_ids.gather(1, pick)
+            for i, token in enumerate(tokens[:, 0].tolist()):
+                done[i] = done[i] or token == end_id
+                if not done[i]:
+                    rows[i].append(token)
+            if all(done):
+                break
+            ids = torch.cat([ids, tokens], dim=1)
+        # A fill that never ended was cut off mid-thought, so drop it.
+        return [row if finished else [] for row, finished in zip(rows, done)]
+
 class GPT(FillsBlanks, nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -160,6 +185,10 @@ class PretrainedGPT(FillsBlanks, nn.Module):
         is_tag = ids >= self.old_vocab
         extra = self.tag_extra[(ids - self.old_vocab).clamp(min=0)]
         return x + extra * is_tag.unsqueeze(-1)
+
+    def last_scores(self, ids):
+        x = self.gpt2.transformer(inputs_embeds=self.embed(ids), use_cache=False).last_hidden_state
+        return self.gpt2.lm_head(x[:, -1])
 
     def forward(self, ids, targets=None):
         # Padding is always at the end, where earlier tokens can't see it.
