@@ -100,8 +100,11 @@ class LyricsDataset(Dataset):
 
 
 def collate(batch, pad_id):
-    """Pad every example to the longest one in the batch."""
-    longest = max(len(x) for x, _ in batch)
+    """Pad every example to the longest one in the batch, rounded up to a multiple of 8.
+
+    Rounding means fewer different batch shapes, so the GPU can reuse its memory.
+    """
+    longest = -(-max(len(x) for x, _ in batch) // 8) * 8
     xs = torch.full((len(batch), longest), pad_id)
     ys = torch.full((len(batch), longest), IGNORE)
     for i, (x, y) in enumerate(batch):

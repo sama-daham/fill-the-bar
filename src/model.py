@@ -138,17 +138,32 @@ class GPT(FillsBlanks, nn.Module):
 class PretrainedGPT(FillsBlanks, nn.Module):
     """DistilGPT-2 with room for our special tokens, used the same way as GPT."""
 
-    def __init__(self, vocab_size, max_len=128):
+    def __init__(self, vocab_size, max_len=128, tag_extra=False):
         super().__init__()
         from transformers import AutoModelForCausalLM
 
         self.max_len = max_len
         self.gpt2 = AutoModelForCausalLM.from_pretrained(PRETRAINED)
+        self.old_vocab = self.gpt2.config.vocab_size
         self.gpt2.resize_token_embeddings(vocab_size)
+        # Our tags start out meaningless. This adds a part to each one that can be
+        # trained with bigger steps, while GPT-2's own values keep their small steps.
+        self.tag_extra = None
+        if tag_extra:
+            width = self.gpt2.config.n_embd
+            self.tag_extra = nn.Parameter(torch.zeros(vocab_size - self.old_vocab, width))
+
+    def embed(self, ids):
+        x = self.gpt2.transformer.wte(ids)
+        if self.tag_extra is None:
+            return x
+        is_tag = ids >= self.old_vocab
+        extra = self.tag_extra[(ids - self.old_vocab).clamp(min=0)]
+        return x + extra * is_tag.unsqueeze(-1)
 
     def forward(self, ids, targets=None):
         # Padding is always at the end, where earlier tokens can't see it.
-        x = self.gpt2.transformer(input_ids=ids, use_cache=False).last_hidden_state
+        x = self.gpt2.transformer(inputs_embeds=self.embed(ids), use_cache=False).last_hidden_state
         if targets is None:
             return self.gpt2.lm_head(x), None
         # Scoring 50,000 tokens is the expensive part, so only do it where we grade.

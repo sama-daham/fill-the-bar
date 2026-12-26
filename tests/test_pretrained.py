@@ -55,6 +55,23 @@ def test_padding_does_not_change_loss():
     assert abs(model(x, y)[1] - model(wide_x, wide_y)[1]) < 1e-4
 
 
+def test_tag_extra_only_touches_tags():
+    boosted = PretrainedGPT(tok.get_vocab_size(), tag_extra=True).eval()
+    boosted.load_state_dict(model.state_dict(), strict=False)
+    with torch.no_grad():  # it starts at zero, so nothing changes yet
+        assert torch.allclose(boosted(x)[0], model(x)[0], atol=1e-3)
+    boosted(x, y)[1].backward()
+    used = {i - boosted.old_vocab for i in x.unique().tolist() if i >= boosted.old_vocab}
+    moved = set(boosted.tag_extra.grad.abs().sum(1).nonzero().flatten().tolist())
+    assert moved and moved <= used
+
+    with torch.no_grad():
+        boosted.tag_extra += 1
+        words = torch.tensor([tok.encode(" i left my keys").ids])
+        assert torch.allclose(boosted.embed(words), boosted.gpt2.transformer.wte(words))
+        assert not torch.allclose(boosted.embed(x), boosted.gpt2.transformer.wte(x))
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

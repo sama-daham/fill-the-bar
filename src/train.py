@@ -40,16 +40,24 @@ def learning_rate(step, total, peak, warmup):
     return peak * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * progress)))
 
 
+def free_memory():
+    """Give back GPU memory that PyTorch is keeping but not using."""
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 @torch.no_grad()
 def evaluate(model, loader, device):
     """Average loss per graded token."""
     model.eval()
+    free_memory()
     total, graded = 0.0, 0
     for x, y in loader:
         n = (y != IGNORE).sum().item()
         total += model(x.to(device), y.to(device))[1].item() * n
         graded += n
     model.train()
+    free_memory()
     return total / graded
 
 
@@ -72,6 +80,7 @@ def main():
     parser.add_argument("--max-steps", type=int, help="end each epoch early, for a quick test")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--tag-lr", type=float, help="distilgpt2 only: bigger steps for our new tags")
     parser.add_argument("--balance", type=float, default=0.5)
     parser.add_argument("--dropout", type=float, default=0.2, help="scratch model only")
     parser.add_argument("--seed", type=int, default=0)
@@ -94,14 +103,17 @@ def main():
         config = asdict(GPTConfig(vocab_size=tokenizer.get_vocab_size(), dropout=args.dropout))
         model = GPT(GPTConfig(**config)).to(device)
     else:
-        config = {"vocab_size": tokenizer.get_vocab_size()}
+        config = {"vocab_size": tokenizer.get_vocab_size(), "tag_extra": args.tag_lr is not None}
         model = PretrainedGPT(**config).to(device).train()
     # Weight decay pulls values toward zero, but only makes sense for the big tables.
     params = list(model.parameters())
+    tag_params = [p for name, p in model.named_parameters() if name == "tag_extra"]
+    main_params = [p for name, p in model.named_parameters() if name != "tag_extra"]
     optimizer = torch.optim.AdamW(
         [
-            {"params": [p for p in params if p.dim() >= 2], "weight_decay": 0.1},
-            {"params": [p for p in params if p.dim() < 2], "weight_decay": 0.0},
+            {"params": [p for p in main_params if p.dim() >= 2], "weight_decay": 0.1, "peak": args.lr},
+            {"params": [p for p in main_params if p.dim() < 2], "weight_decay": 0.0, "peak": args.lr},
+            *({"params": [p], "weight_decay": 0.0, "peak": args.tag_lr} for p in tag_params),
         ],
         lr=args.lr, betas=(0.9, 0.95),
     )
@@ -116,7 +128,7 @@ def main():
         started, running = time.time(), torch.zeros((), device=device)
         for x, y in islice(train_loader, args.max_steps):
             for group in optimizer.param_groups:
-                group["lr"] = learning_rate(step, total_steps, args.lr, warmup=200)
+                group["lr"] = learning_rate(step, total_steps, group["peak"], warmup=200)
             _, loss = model(x.to(device), y.to(device))  # 1. predict, 2. measure
             optimizer.zero_grad()
             loss.backward()  # 3. how did each value affect the loss?
@@ -124,6 +136,8 @@ def main():
             optimizer.step()  # 4. nudge every value
             running += loss.detach()
             step += 1
+            if step % 50 == 0:
+                free_memory()
 
         train_loss, val_loss = running.item() / (args.max_steps or len(train_loader)), evaluate(model, val_loader, device)
         history.append({"epoch": epoch, "train": train_loss, "val": val_loss})
