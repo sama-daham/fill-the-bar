@@ -1,6 +1,9 @@
 """Fill-in-the-blank examples for a GPT-style model.
 
 <drake> I left my<blank> inside the car<fill> keys<end>
+
+With context, the lines before it come first, each ending in a line break:
+<drake> we were running late again\n I left my<blank> inside the car<fill> keys<end>
 """
 import json
 import random
@@ -62,22 +65,27 @@ def choose_blank(line, rng):
     return words[:start], words[start : start + size], words[start + size :]
 
 
-def format_example(artist, before, hidden, after):
-    """Return (prompt, answer). Each word carries its leading space, as in GPT-2."""
+def format_example(artist, before, hidden, after, context=()):
+    """Return (opening, question, answer). Each word carries its leading space, as in GPT-2."""
     spaced = lambda words: "".join(" " + w for w in words)
-    prompt = f"{artist_tag(artist)}{spaced(before)}{BLANK}{spaced(after)}{FILL}"
-    return prompt, f"{spaced(hidden)}{END}"
+    opening = artist_tag(artist) + "".join(spaced(line.split()) + "\n" for line in context)
+    question = f"{spaced(before)}{BLANK}{spaced(after)}{FILL}"
+    return opening, question, f"{spaced(hidden)}{END}"
 
 
 class LyricsDataset(Dataset):
-    """grade="all" grades every token; grade="fill" grades only the answer and <end>."""
+    """grade="all" grades the whole line; grade="fill" grades only the answer and <end>.
 
-    def __init__(self, split, tokenizer, grade="all"):
+    context is the most earlier lines to include. They are read but never graded.
+    """
+
+    def __init__(self, split, tokenizer, grade="all", context=0):
         if grade not in ("all", "fill"):
             raise ValueError(f"grade must be 'all' or 'fill', not {grade!r}")
         self.rows = load_rows(split)
         self.tokenizer = tokenizer
         self.grade = grade
+        self.context = context
         self.fixed_blanks = split != "train"
 
     def __len__(self):
@@ -88,14 +96,19 @@ class LyricsDataset(Dataset):
         # Training gets a new blank every time. Val and test always get the same one,
         # so scores can be compared between epochs and models.
         rng = random.Random(i) if self.fixed_blanks else random
-        prompt, answer = format_example(row["artist"], *choose_blank(row["line"], rng))
-        prompt_ids = self.tokenizer.encode(prompt).ids
-        answer_ids = self.tokenizer.encode(answer).ids
-
-        ids = torch.tensor(prompt_ids + answer_ids)
+        blank = choose_blank(row["line"], rng)
+        # Training sees anywhere from no context to all of it, so the model handles both.
+        n = self.context if self.fixed_blanks else rng.randint(0, self.context)
+        context = row["context"][-n:] if n else []
+        opening, question, answer = (
+            self.tokenizer.encode(part).ids for part in format_example(row["artist"], *blank, context)
+        )
+        ids = torch.tensor(opening + question + answer)
         x, y = ids[:-1], ids[1:].clone()  # y is x shifted by one: the next token
         if self.grade == "fill":
-            y[: len(prompt_ids) - 1] = IGNORE
+            y[: len(opening + question) - 1] = IGNORE
+        else:
+            y[: len(opening) - 1] = IGNORE
         return x, y
 
 

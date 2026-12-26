@@ -80,6 +80,8 @@ def main():
     parser.add_argument("--max-steps", type=int, help="end each epoch early, for a quick test")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--context", type=int, default=0, help="most earlier lines to show (up to 2)")
+    parser.add_argument("--init", help="start from this saved model instead of from the beginning")
     parser.add_argument("--tag-lr", type=float, help="distilgpt2 only: bigger steps for our new tags")
     parser.add_argument("--balance", type=float, default=0.5)
     parser.add_argument("--dropout", type=float, default=0.2, help="scratch model only")
@@ -91,13 +93,13 @@ def main():
     tokenizer = load_tokenizer(args.base)
     pad = partial(collate, pad_id=tokenizer.token_to_id(PAD))
 
-    train_data = LyricsDataset("train", tokenizer, args.grade)
+    train_data = LyricsDataset("train", tokenizer, args.grade, args.context)
     train_loader = DataLoader(
         train_data, args.batch_size, collate_fn=pad,
         sampler=balanced_sampler(train_data.rows, args.balance),
     )
     # Val always grades the fill only, so every training setup is scored the same way.
-    val_loader = DataLoader(LyricsDataset("val", tokenizer, "fill"), 128, collate_fn=pad)
+    val_loader = DataLoader(LyricsDataset("val", tokenizer, "fill", args.context), 128, collate_fn=pad)
 
     if args.base == "scratch":
         config = asdict(GPTConfig(vocab_size=tokenizer.get_vocab_size(), dropout=args.dropout))
@@ -105,6 +107,10 @@ def main():
     else:
         config = {"vocab_size": tokenizer.get_vocab_size(), "tag_extra": args.tag_lr is not None}
         model = PretrainedGPT(**config).to(device).train()
+    if args.init:
+        start, _ = load_checkpoint(MODELS / f"{args.init}.pt", device)
+        model.load_state_dict(start.state_dict())
+        del start
     # Weight decay pulls values toward zero, but only makes sense for the big tables.
     params = list(model.parameters())
     tag_params = [p for name, p in model.named_parameters() if name == "tag_extra"]

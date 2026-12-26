@@ -3,6 +3,7 @@
 .venv/bin/python src/fill.py                                         (asks you for lines)
 .venv/bin/python src/fill.py "I left my ___ inside the car" --artist sza
 .venv/bin/python src/fill.py "I left my ___ inside the car"          (all seven artists)
+.venv/bin/python src/fill.py "I left my ___ inside the car" --previous "we were running late" "I was half asleep"
 """
 import argparse
 import os
@@ -14,7 +15,7 @@ os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 
 import torch
 
-from dataset import ARTISTS, BLANK, END, FILL, SPECIAL_TOKENS, artist_tag, load_tokenizer
+from dataset import ARTISTS, END, SPECIAL_TOKENS, format_example, load_tokenizer
 from model import load_checkpoint
 from prepare_data import clean_text
 from train import MODELS
@@ -54,17 +55,19 @@ class Filler:
         self.model, saved = load_checkpoint(MODELS / f"{name}.pt", device)
         self.model.eval()
         self.tokenizer = load_tokenizer(saved["args"].get("base", "scratch"))
+        self.context = saved["args"].get("context", 0)  # earlier lines it can use
         self.end_id = self.tokenizer.token_to_id(END)
         banned = [t for t in SPECIAL_TOKENS if t != END] + ["<|endoftext|>"]
         ids = [self.tokenizer.token_to_id(t) for t in banned]
         self.banned = [i for i in ids if i is not None]
 
-    def fills(self, line, artist, count, temperature):
-        """Up to `count` different fills for one line."""
+    def fills(self, line, artist, count, temperature, previous=()):
+        """Up to `count` different fills for one line. `previous` is the lines before it."""
         before, touching, after = parse_line(line)
-        spaced = lambda text: f" {text}" if text else ""
-        prompt = f"{artist_tag(artist)}{spaced(before)}{BLANK}{spaced(after)}{FILL}"
-        ids = self.tokenizer.encode(prompt).ids
+        previous = [clean_text(p) for p in previous if p.strip()]
+        previous = previous[-self.context :] if self.context else []
+        opening, question, _ = format_example(artist, before.split(), [], after.split(), previous)
+        ids = self.tokenizer.encode(opening).ids + self.tokenizer.encode(question).ids
         if len(ids) > self.model.max_len - 20:
             raise ValueError("that line is too long")
         found = {}
@@ -80,11 +83,11 @@ class Filler:
         return list(found.values())
 
 
-def show(filler, line, artists, count, temperature):
+def show(filler, line, artists, count, temperature, previous=()):
     before, touching, after = parse_line(line)
     for artist in artists:
         print(f"\n{artist}")
-        for text in filler.fills(line, artist, count, temperature):
+        for text in filler.fills(line, artist, count, temperature, previous):
             bold = f"\033[1m{text}\033[0m" if os.isatty(1) else f"[{text}]"
             print("  " + " ".join(p for p in (before, bold + touching, after) if p))
     print()
@@ -94,10 +97,12 @@ def main():
     parser = argparse.ArgumentParser(description="Fill in a lyric the way an artist would.")
     parser.add_argument("line", nargs="?", help='a line with ___ for the blank, in quotes')
     parser.add_argument("--artist", default="all", help="a name, or 'all' (default)")
+    parser.add_argument("--previous", nargs="+", default=[], metavar="LINE",
+                        help="up to two lines that come before it, in order")
     parser.add_argument("--count", type=int, default=3, help="fills per artist")
     parser.add_argument("--temperature", type=float, default=0.8,
                         help="0 = always the most likely fill, higher = more surprising")
-    parser.add_argument("--model", default="distil-tags")
+    parser.add_argument("--model", default="distil-context")
     args = parser.parse_args()
 
     if args.line:
@@ -106,7 +111,10 @@ def main():
             artists = find_artists(args.artist)
         except ValueError as error:
             parser.error(str(error))
-        show(Filler(args.model), args.line, artists, args.count, args.temperature)
+        filler = Filler(args.model)
+        if args.previous and not filler.context:
+            parser.error(f"{args.model} wasn't trained to use previous lines")
+        show(filler, args.line, artists, args.count, args.temperature, args.previous)
         return
 
     print("Loading the model...")
@@ -120,7 +128,14 @@ def main():
                 break
             parse_line(line)
             artists = find_artists(input("Artist (name, number, or Enter for all): "))
-            show(filler, line, artists, args.count, args.temperature)
+            previous = []
+            while len(previous) < filler.context:
+                n = len(previous) + 1
+                text = input(f"Previous line {n} of up to {filler.context}, in order (Enter to skip): ")
+                if not text.strip():
+                    break
+                previous.append(text)
+            show(filler, line, artists, args.count, args.temperature, previous)
         except ValueError as error:
             print(f"  {error}")
         except (EOFError, KeyboardInterrupt):

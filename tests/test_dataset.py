@@ -70,6 +70,27 @@ def test_targets():
         assert (y2[:start] == IGNORE).all() and torch.equal(y2[start:], y[start:])
 
 
+def test_context():
+    newline, tag = tok.encode("\n").ids[-1], {tok.token_to_id(artist_tag(a)) for a in ARTISTS}
+    for grade in ("all", "fill"):
+        plain, two = (LyricsDataset("val", tok, grade, n) for n in (0, 2))
+        for i in range(500):
+            (x0, y0), (x, y) = plain[i], two[i]
+            extra = len(x) - len(x0)
+            assert x[0].item() in tag and x[0] == x0[0]
+            assert (x == newline).sum() == len(two.rows[i]["context"])
+            # Same question and answer after the context, and the context isn't graded.
+            assert torch.equal(x[1 + extra :], x0[1:])
+            assert torch.equal(y[extra:], y0) and (y[:extra] == IGNORE).all()
+
+
+def test_context_is_not_the_line_itself():
+    for rs in rows.values():
+        for r in rs:
+            assert len(r["context"]) <= 2
+            assert normalize(r["line"]) not in {normalize(c) for c in r["context"]}
+
+
 def test_blanks_fixed_only_when_held_out():
     val, train = LyricsDataset("val", tok), LyricsDataset("train", tok)
     assert all(torch.equal(val[i][0], val[i][0]) for i in range(100))

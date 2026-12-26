@@ -12,6 +12,7 @@ from pathlib import Path
 
 DATA = Path("data")
 MIN_WORDS, MAX_WORDS = 4, 20
+CONTEXT_LINES = 2  # how many earlier lines to keep with each line
 VAL_FRACTION = TEST_FRACTION = 0.1
 SEED = 0
 
@@ -62,8 +63,8 @@ def label_is_ours(label, artist):
 
 
 def song_lines(song, dropped):
-    """Unique, usable lines performed by the song's own artist."""
-    lines, seen, ours = [], set(), True
+    """Unique, usable lines by the song's own artist, as {line: lines just before it}."""
+    lines, seen, ours, recent = {}, set(), True, []
     for raw in song["lyrics"].splitlines():
         line = clean_text(raw)
         if not line or SNIPPET_NOTE.match(line):
@@ -75,15 +76,21 @@ def song_lines(song, dropped):
             continue
         if not ours:
             dropped["guest or shared"] += 1
-        elif "[" in line or "]" in line:
+            recent = []  # never use someone else's words as context
+            continue
+        if "[" in line or "]" in line:
             dropped["unclear transcription"] += 1
-        elif not MIN_WORDS <= len(line.split()) <= MAX_WORDS:
+            recent = []
+            continue
+        if not MIN_WORDS <= len(line.split()) <= MAX_WORDS:
             dropped["too short or long"] += 1
         elif normalize(line) in seen or not normalize(line):
             dropped["repeat within song"] += 1
         else:
             seen.add(normalize(line))
-            lines.append(line)
+            lines[line] = list(recent)
+        # Short and repeated lines aren't practice examples, but they are still context.
+        recent = (recent + [line])[-CONTEXT_LINES:] if len(line.split()) <= MAX_WORDS else []
     return lines
 
 
@@ -150,7 +157,7 @@ def main():
                 continue
             lines = song_lines(row, dropped)
             if lines:
-                songs.append({"artist": row["artist"], "title": row["title"], "lines": lines})
+                songs.append({"artist": row["artist"], "title": row["title"], "lines": list(lines), "context": lines})
 
     groups = group_versions(songs)
     for group in groups:  # keep one copy of a line, however many versions it is in
@@ -174,7 +181,8 @@ def main():
                         dropped["held-out line seen elsewhere"] += 1
                         continue
                     counts[song["artist"]] += 1
-                    row = {"artist": song["artist"], "title": song["title"], "line": line}
+                    row = {"artist": song["artist"], "title": song["title"], "line": line,
+                           "context": song["context"][line]}
                     f.write(json.dumps(row) + "\n")
         seen |= {normalize(l) for s in splits[name] for l in s["lines"]}
         print(f"{name}: {sum(counts.values())} lines {dict(counts.most_common())}")

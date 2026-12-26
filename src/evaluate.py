@@ -18,10 +18,10 @@ from train import MODELS, show_samples
 
 
 @torch.no_grad()
-def swap_losses(model, tokenizer, split, device):
+def swap_losses(model, tokenizer, split, device, context=0):
     """Loss of each line's real fill under every artist's tag: (lines, artists)."""
     model.eval()
-    data = LyricsDataset(split, tokenizer, "fill")
+    data = LyricsDataset(split, tokenizer, "fill", context)
     pad = partial(collate, pad_id=tokenizer.token_to_id(PAD))
     tags = [tokenizer.token_to_id(artist_tag(a)) for a in ARTISTS]
     rows, tokens = [], 0
@@ -46,17 +46,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("names", nargs="+")
     parser.add_argument("--split", choices=["val", "test"], default="val", help="save test for the end")
+    parser.add_argument("--context", type=int, help="earlier lines to show (default: as trained)")
     args = parser.parse_args()
     device = "mps" if torch.backends.mps.is_available() else "cpu"
 
     for name in args.names:
         model, saved = load_checkpoint(MODELS / f"{name}.pt", device)
         tokenizer = load_tokenizer(saved["args"].get("base", "scratch"))
-        losses, truth, tokens = swap_losses(model, tokenizer, args.split, device)
+        context = saved["args"].get("context", 0) if args.context is None else args.context
+        losses, truth, tokens = swap_losses(model, tokenizer, args.split, device, context)
         real = losses.gather(1, truth[:, None])
         hit = (losses.argmin(1) == truth).float()
         by_artist = {a: hit[truth == i].mean().item() for i, a in enumerate(ARTISTS)}
-        print(f"\n{name} (epoch {saved['epoch']}) on {args.split}")
+        print(f"\n{name} (epoch {saved['epoch']}) on {args.split}, {context} earlier lines")
         print(f"  loss per line {real.mean():.3f}, per token {real.sum() / tokens:.3f}")
         print(f"  artist swap: right tag wins {hit.mean():.1%}, chance {1 / len(ARTISTS):.1%}")
         print("   ", ", ".join(f"{a} {v:.0%}" for a, v in by_artist.items()))
