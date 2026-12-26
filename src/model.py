@@ -1,0 +1,135 @@
+"""A small GPT, written from scratch.
+
+Shapes: B = examples in the batch, T = tokens per example, C = numbers per token.
+"""
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from dataset import IGNORE
+
+
+@dataclass
+class GPTConfig:
+    vocab_size: int = 8000
+    max_len: int = 128
+    n_blocks: int = 4
+    n_heads: int = 4
+    width: int = 256
+    dropout: float = 0.2
+
+
+class Attention(nn.Module):
+    """Each token gathers information from itself and the tokens before it."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        assert cfg.width % cfg.n_heads == 0
+        self.n_heads = cfg.n_heads
+        self.qkv = nn.Linear(cfg.width, 3 * cfg.width)
+        self.out = nn.Linear(cfg.width, cfg.width)
+        self.weight_dropout = nn.Dropout(cfg.dropout)
+        self.out_dropout = nn.Dropout(cfg.dropout)
+        not_future = torch.ones(cfg.max_len, cfg.max_len, dtype=torch.bool).tril()
+        self.register_buffer("not_future", not_future, persistent=False)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        # query: what am I looking for?  key: what do I contain?  value: what do I pass on?
+        # Heads run side by side, so each can look for something different.
+        q, k, v = (
+            part.view(B, T, self.n_heads, C // self.n_heads).transpose(1, 2)
+            for part in self.qkv(x).chunk(3, dim=-1)
+        )
+        # How well each token's query matches every key: (B, heads, T, T)
+        scores = q @ k.transpose(-2, -1) / k.size(-1) ** 0.5
+        # A score of -inf becomes a weight of 0, so later tokens can't be seen.
+        scores = scores.masked_fill(~self.not_future[:T, :T], float("-inf"))
+        weights = self.weight_dropout(scores.softmax(dim=-1))
+        gathered = (weights @ v).transpose(1, 2).reshape(B, T, C)
+        return self.out_dropout(self.out(gathered))
+
+
+class Block(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(cfg.width)
+        self.attention = Attention(cfg)
+        self.norm2 = nn.LayerNorm(cfg.width)
+        self.feed_forward = nn.Sequential(
+            nn.Linear(cfg.width, 4 * cfg.width),
+            nn.GELU(),
+            nn.Linear(4 * cfg.width, cfg.width),
+            nn.Dropout(cfg.dropout),
+        )
+
+    def forward(self, x):
+        # "x +" means each step adds to what is there instead of replacing it.
+        x = x + self.attention(self.norm1(x))
+        x = x + self.feed_forward(self.norm2(x))
+        return x
+
+
+class GPT(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+        self.token_embedding = nn.Embedding(cfg.vocab_size, cfg.width)
+        self.position_embedding = nn.Embedding(cfg.max_len, cfg.width)
+        self.dropout = nn.Dropout(cfg.dropout)
+        self.blocks = nn.ModuleList(Block(cfg) for _ in range(cfg.n_blocks))
+        self.norm = nn.LayerNorm(cfg.width)
+        self.output = nn.Linear(cfg.width, cfg.vocab_size, bias=False)
+
+        self.apply(self._init_weights)
+        # Each block adds to x twice, so start those additions small.
+        for block in self.blocks:
+            for layer in (block.attention.out, block.feed_forward[2]):
+                nn.init.normal_(layer.weight, std=0.02 / (2 * cfg.n_blocks) ** 0.5)
+        # Reading a token and predicting it use the same table, which saves 2M values.
+        self.output.weight = self.token_embedding.weight
+
+    @staticmethod
+    def _init_weights(module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, std=0.02)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            nn.init.zeros_(module.bias)
+
+    def forward(self, ids, targets=None):
+        """Return next-token scores (B, T, vocab), and the loss if targets are given."""
+        T = ids.size(1)
+        positions = torch.arange(T, device=ids.device)
+        x = self.dropout(self.token_embedding(ids) + self.position_embedding(positions))
+        for block in self.blocks:
+            x = block(x)
+        scores = self.output(self.norm(x))
+        if targets is None:
+            return scores, None
+        loss = F.cross_entropy(scores.flatten(0, 1), targets.flatten(), ignore_index=IGNORE)
+        return scores, loss
+
+    @torch.no_grad()
+    def fill(self, prompt_ids, end_id, banned_ids=(), max_new=16, temperature=0.8, top_k=50):
+        """Write the missing words for one prompt. temperature=0 always takes the top token."""
+        was_training = self.training
+        self.eval()
+        ids = torch.tensor([prompt_ids], device=self.token_embedding.weight.device)
+        new = []
+        for _ in range(min(max_new, self.cfg.max_len - len(prompt_ids))):
+            scores = self(ids)[0][0, -1]
+            scores[list(banned_ids)] = float("-inf")
+            if temperature == 0:
+                token = scores.argmax().view(1)
+            else:
+                best, best_ids = scores.topk(min(top_k, scores.numel()))
+                pick = torch.multinomial((best / temperature).softmax(-1), 1)
+                token = best_ids[pick]
+            if token.item() == end_id:
+                break
+            new.append(token.item())
+            ids = torch.cat([ids, token.view(1, 1)], dim=1)
+        self.train(was_training)
+        return new
