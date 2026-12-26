@@ -2,4 +2,5 @@ torch
 datasets
 jupyter
 nbstripout
-tokenizers
+tokenizers<1
+transformers

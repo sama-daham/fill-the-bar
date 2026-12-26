@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dataset import IGNORE
+from dataset import IGNORE, PRETRAINED
 
 
 @dataclass
@@ -72,10 +72,36 @@ class Block(nn.Module):
         return x
 
 
-class GPT(nn.Module):
+class FillsBlanks:
+    """Lets a model write the missing words. Needs a max_len and forward(ids) -> scores, loss."""
+
+    @torch.no_grad()
+    def fill(self, prompt_ids, end_id, banned_ids=(), max_new=16, temperature=0.8, top_k=50):
+        """Write the missing words for one prompt. temperature=0 always takes the top token."""
+        was_training = self.training
+        self.eval()
+        ids = torch.tensor([prompt_ids], device=next(self.parameters()).device)
+        new = []
+        for _ in range(min(max_new, self.max_len - len(prompt_ids))):
+            scores = self(ids)[0][0, -1]
+            scores[list(banned_ids)] = float("-inf")
+            if temperature == 0:
+                token = scores.argmax().view(1)
+            else:
+                best, best_ids = scores.topk(min(top_k, scores.numel()))
+                pick = torch.multinomial((best / temperature).softmax(-1), 1)
+                token = best_ids[pick]
+            if token.item() == end_id:
+                break
+            new.append(token.item())
+            ids = torch.cat([ids, token.view(1, 1)], dim=1)
+        self.train(was_training)
+        return new
+
+class GPT(FillsBlanks, nn.Module):
     def __init__(self, cfg):
         super().__init__()
-        self.cfg = cfg
+        self.max_len = cfg.max_len
         self.token_embedding = nn.Embedding(cfg.vocab_size, cfg.width)
         self.position_embedding = nn.Embedding(cfg.max_len, cfg.width)
         self.dropout = nn.Dropout(cfg.dropout)
@@ -106,30 +132,41 @@ class GPT(nn.Module):
         for block in self.blocks:
             x = block(x)
         scores = self.output(self.norm(x))
-        if targets is None:
-            return scores, None
-        loss = F.cross_entropy(scores.flatten(0, 1), targets.flatten(), ignore_index=IGNORE)
-        return scores, loss
+        return scores, None if targets is None else next_token_loss(scores, targets)
 
-    @torch.no_grad()
-    def fill(self, prompt_ids, end_id, banned_ids=(), max_new=16, temperature=0.8, top_k=50):
-        """Write the missing words for one prompt. temperature=0 always takes the top token."""
-        was_training = self.training
-        self.eval()
-        ids = torch.tensor([prompt_ids], device=self.token_embedding.weight.device)
-        new = []
-        for _ in range(min(max_new, self.cfg.max_len - len(prompt_ids))):
-            scores = self(ids)[0][0, -1]
-            scores[list(banned_ids)] = float("-inf")
-            if temperature == 0:
-                token = scores.argmax().view(1)
-            else:
-                best, best_ids = scores.topk(min(top_k, scores.numel()))
-                pick = torch.multinomial((best / temperature).softmax(-1), 1)
-                token = best_ids[pick]
-            if token.item() == end_id:
-                break
-            new.append(token.item())
-            ids = torch.cat([ids, token.view(1, 1)], dim=1)
-        self.train(was_training)
-        return new
+
+class PretrainedGPT(FillsBlanks, nn.Module):
+    """DistilGPT-2 with room for our special tokens, used the same way as GPT."""
+
+    def __init__(self, vocab_size, max_len=128):
+        super().__init__()
+        from transformers import AutoModelForCausalLM
+
+        self.max_len = max_len
+        self.gpt2 = AutoModelForCausalLM.from_pretrained(PRETRAINED)
+        self.gpt2.resize_token_embeddings(vocab_size)
+
+    def forward(self, ids, targets=None):
+        # Padding is always at the end, where earlier tokens can't see it.
+        x = self.gpt2.transformer(input_ids=ids, use_cache=False).last_hidden_state
+        if targets is None:
+            return self.gpt2.lm_head(x), None
+        # Scoring 50,000 tokens is the expensive part, so only do it where we grade.
+        graded = targets != IGNORE
+        scores = self.gpt2.lm_head(x[graded])
+        return scores, F.cross_entropy(scores, targets[graded])
+
+
+def next_token_loss(scores, targets):
+    return F.cross_entropy(scores.flatten(0, 1), targets.flatten(), ignore_index=IGNORE)
+
+
+def load_checkpoint(path, device):
+    """Rebuild a saved model. Returns (model, checkpoint)."""
+    saved = torch.load(path, map_location=device)
+    if saved["args"].get("base", "scratch") == "scratch":
+        model = GPT(GPTConfig(**saved["config"]))
+    else:
+        model = PretrainedGPT(**saved["config"])
+    model.load_state_dict(saved["model"])
+    return model.to(device), saved

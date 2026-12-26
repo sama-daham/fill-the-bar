@@ -7,7 +7,7 @@ import random
 from pathlib import Path
 
 import torch
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, normalizers
 from torch.utils.data import Dataset
 
 from bpe import build_tokenizer
@@ -19,6 +19,7 @@ ARTISTS = [
 ]
 PAD, BLANK, FILL, END = "<pad>", "<blank>", "<fill>", "<end>"
 VOCAB_SIZE = 8000
+PRETRAINED = "distilbert/distilgpt2"
 MAX_BLANK = 5
 IGNORE = -100  # cross_entropy skips targets with this value
 
@@ -43,8 +44,14 @@ def train_tokenizer():
     return load_tokenizer()
 
 
-def load_tokenizer():
-    return Tokenizer.from_file(str(TOKENIZER_PATH)).compile()
+def load_tokenizer(base="scratch"):
+    if base == "scratch":
+        return Tokenizer.from_file(str(TOKENIZER_PATH))
+    # GPT-2's own vocabulary, plus our tags. Lowercased so both models see the same text.
+    tokenizer = Tokenizer.from_pretrained(PRETRAINED)
+    tokenizer.normalizer = normalizers.Lowercase()
+    tokenizer.add_special_tokens(SPECIAL_TOKENS)
+    return tokenizer
 
 
 def choose_blank(line, rng):

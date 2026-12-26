@@ -1,6 +1,7 @@
-"""Train the small GPT, keeping the version with the lowest validation loss.
+"""Train a model, keeping the version with the lowest validation loss.
 
 .venv/bin/python src/train.py --grade all --name scratch-all
+.venv/bin/python src/train.py --base distilgpt2 --lr 5e-5 --epochs 6 --patience 2 --name distil-all
 """
 import argparse
 import json
@@ -9,6 +10,7 @@ import time
 from collections import Counter
 from dataclasses import asdict
 from functools import partial
+from itertools import islice
 from pathlib import Path
 
 import torch
@@ -17,7 +19,7 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 from dataset import (
     END, FILL, IGNORE, PAD, SPECIAL_TOKENS, LyricsDataset, artist_tag, collate, load_tokenizer,
 )
-from model import GPT, GPTConfig
+from model import GPT, GPTConfig, PretrainedGPT, load_checkpoint
 
 MODELS = Path("models")
 SAMPLE = "I left my<blank> inside the car"  # made-up line, printed as we go
@@ -63,19 +65,21 @@ def show_samples(model, tokenizer, artists):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--name", default="scratch")
+    parser.add_argument("--base", choices=["scratch", "distilgpt2"], default="scratch")
     parser.add_argument("--grade", choices=["all", "fill"], default="all")
     parser.add_argument("--epochs", type=int, default=30, help="most passes through the data")
     parser.add_argument("--patience", type=int, default=4, help="stop after this many without improving")
+    parser.add_argument("--max-steps", type=int, help="end each epoch early, for a quick test")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--balance", type=float, default=0.5)
-    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--dropout", type=float, default=0.2, help="scratch model only")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
     device = "mps" if torch.backends.mps.is_available() else "cpu"
-    tokenizer = load_tokenizer()
+    tokenizer = load_tokenizer(args.base)
     pad = partial(collate, pad_id=tokenizer.token_to_id(PAD))
 
     train_data = LyricsDataset("train", tokenizer, args.grade)
@@ -84,10 +88,14 @@ def main():
         sampler=balanced_sampler(train_data.rows, args.balance),
     )
     # Val always grades the fill only, so every training setup is scored the same way.
-    val_loader = DataLoader(LyricsDataset("val", tokenizer, "fill"), 256, collate_fn=pad)
+    val_loader = DataLoader(LyricsDataset("val", tokenizer, "fill"), 128, collate_fn=pad)
 
-    config = GPTConfig(vocab_size=tokenizer.get_vocab_size(), dropout=args.dropout)
-    model = GPT(config).to(device)
+    if args.base == "scratch":
+        config = asdict(GPTConfig(vocab_size=tokenizer.get_vocab_size(), dropout=args.dropout))
+        model = GPT(GPTConfig(**config)).to(device)
+    else:
+        config = {"vocab_size": tokenizer.get_vocab_size()}
+        model = PretrainedGPT(**config).to(device).train()
     # Weight decay pulls values toward zero, but only makes sense for the big tables.
     params = list(model.parameters())
     optimizer = torch.optim.AdamW(
@@ -106,7 +114,7 @@ def main():
 
     for epoch in range(1, args.epochs + 1):
         started, running = time.time(), torch.zeros((), device=device)
-        for x, y in train_loader:
+        for x, y in islice(train_loader, args.max_steps):
             for group in optimizer.param_groups:
                 group["lr"] = learning_rate(step, total_steps, args.lr, warmup=200)
             _, loss = model(x.to(device), y.to(device))  # 1. predict, 2. measure
@@ -117,7 +125,7 @@ def main():
             running += loss.detach()
             step += 1
 
-        train_loss, val_loss = running.item() / len(train_loader), evaluate(model, val_loader, device)
+        train_loss, val_loss = running.item() / (args.max_steps or len(train_loader)), evaluate(model, val_loader, device)
         history.append({"epoch": epoch, "train": train_loss, "val": val_loss})
         improved = val_loss < best
         print(f"epoch {epoch:2d}  train {train_loss:.3f}  val {val_loss:.3f}"
@@ -125,7 +133,7 @@ def main():
         if improved:
             best, best_epoch = val_loss, epoch
             torch.save(
-                {"model": model.state_dict(), "config": asdict(config),
+                {"model": model.state_dict(), "config": config,
                  "args": vars(args), "epoch": epoch, "val": val_loss},
                 MODELS / f"{args.name}.pt",
             )
@@ -134,8 +142,7 @@ def main():
             break
 
     (MODELS / f"{args.name}.json").write_text(json.dumps(history, indent=1))
-    saved = torch.load(MODELS / f"{args.name}.pt", map_location=device)
-    model.load_state_dict(saved["model"])
+    model, _ = load_checkpoint(MODELS / f"{args.name}.pt", device)
     print(f"best: epoch {best_epoch}, val {best:.3f}")
     show_samples(model, tokenizer, ["Drake", "SZA", "21 Savage"])
 
