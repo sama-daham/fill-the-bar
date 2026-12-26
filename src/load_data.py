@@ -33,6 +33,7 @@ def main():
         ds = ds.take(args.limit)
     counts = Counter()
 
+    OUT_PATH.parent.mkdir(exist_ok=True)
     with OUT_PATH.open("w") as f:
         for i, row in enumerate(ds, start=1):
             if i % 1000 == 0 and (args.limit or i % 50_000 == 0):
