@@ -6,6 +6,7 @@
 import argparse
 import json
 import math
+import random
 import time
 from collections import Counter
 from dataclasses import asdict
@@ -89,6 +90,7 @@ def main():
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
+    random.seed(args.seed)  # the blanks are chosen with Python's own random
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     tokenizer = load_tokenizer(args.base)
     pad = partial(collate, pad_id=tokenizer.token_to_id(PAD))

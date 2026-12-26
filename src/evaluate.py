@@ -61,6 +61,9 @@ def main():
         print(f"\n{name} (epoch {saved['epoch']}) on {args.split}, {context} earlier lines")
         print(f"  loss per line {real.mean():.3f}, per token {real.sum() / tokens:.3f}")
         print(f"  artist swap: right tag wins {hit.mean():.1%}, chance {1 / len(ARTISTS):.1%}")
+        share = truth.bincount(minlength=len(ARTISTS)).max().item() / len(truth)
+        print(f"  balanced: {sum(by_artist.values()) / len(by_artist):.1%} (each artist counts equally), "
+              f"always guessing the biggest artist would get {share:.1%} unbalanced")
         print("   ", ", ".join(f"{a} {v:.0%}" for a, v in by_artist.items()))
         torch.manual_seed(0)
         show_samples(model, tokenizer, ["Drake", "SZA", "21 Savage"])
